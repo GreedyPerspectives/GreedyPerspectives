@@ -1,0 +1,73 @@
+# Greedy Perspectives (IROS 2024) - headless replication image.
+#
+# Build (from the repository root; the AI-Toolbox submodule is fetched at the
+# pinned commit if it was not checked out):
+#   docker build -f docker/Dockerfile.demo -t greedyperspectives:demo .
+#
+# Run the demo (ctest + formation baseline vs. sequential greedy planner on the
+# "merge" scenario, rendered offscreen with Mesa llvmpipe under Xvfb; CPU only):
+#   docker run --rm greedyperspectives:demo
+#   -> per-step coverage, "Average Coverage" of both planners,
+#      "[demo] RESULT: PASS|FAIL"
+#
+# Other scenarios / methods (corridor, forest, large, merge, split; form, seq,
+# nocol, rr):
+#   docker run --rm -e DEMO_SCENARIO=forest -e DEMO_METHODS="form seq nocol" greedyperspectives:demo
+# Keep the CSV / BEV images: add -e DEMO_OUT=/out -v "$PWD/out":/out
+# Interactive viewer (X11 host):
+#   xhost +local:docker
+#   docker run --rm -it -e DISPLAY=$DISPLAY -v /tmp/.X11-unix:/tmp/.X11-unix \
+#       -w /app/build greedyperspectives:demo ./coverage-planner experiments/merge/seq.yaml -v
+
+FROM ubuntu:22.04
+
+ARG VCPKG_COMMIT=2026.10.16
+ARG AITOOLBOX_COMMIT=9314b92b50eaac47c17da5b08b00144b70e51747
+ARG JOBS=3
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    VCPKG_ROOT=/opt/vcpkg \
+    VCPKG_MAX_CONCURRENCY=${JOBS} \
+    VCPKG_DISABLE_METRICS=1 \
+    MAKEFLAGS=-j${JOBS}
+
+# Toolchain, vcpkg prerequisites, X11/GL headers for the glfw3/glew ports,
+# AI-Toolbox deps (boost, lp_solve, eigen) and Xvfb + Mesa for headless GL.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential cmake git curl ca-certificates zip unzip tar pkg-config \
+        ninja-build python3 \
+        libxmu-dev libxi-dev libgl-dev libxinerama-dev libxcursor-dev xorg-dev \
+        libglu1-mesa-dev libxrandr-dev libxxf86vm-dev autoconf autoconf-archive \
+        automake libtool \
+        libboost-all-dev liblpsolve55-dev lp-solve libeigen3-dev \
+        xvfb xauth libgl1-mesa-dri libglx-mesa0 mesa-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN git clone https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT" \
+    && git -C "$VCPKG_ROOT" checkout -q "$VCPKG_COMMIT" \
+    && "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+
+WORKDIR /app
+
+# Dependencies first (vcpkg manifest), so code edits do not rebuild them.
+COPY vcpkg.json /app/vcpkg.json
+RUN "$VCPKG_ROOT/vcpkg" install --x-install-root=/app/vcpkg_installed \
+    && rm -rf "$VCPKG_ROOT/buildtrees" "$VCPKG_ROOT/downloads" "$VCPKG_ROOT/packages"
+
+COPY . /app
+
+RUN if [ ! -f libs/AI-Toolbox/CMakeLists.txt ]; then \
+        rm -rf libs/AI-Toolbox \
+        && git clone https://github.com/Svalorzen/AI-Toolbox.git libs/AI-Toolbox \
+        && git -C libs/AI-Toolbox checkout -q "$AITOOLBOX_COMMIT"; \
+    fi \
+    && cmake -B build -S . -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
+        -DVCPKG_INSTALLED_DIR=/app/vcpkg_installed \
+    && make -C build -j"${JOBS}" \
+    && chmod 0755 docker/run_demo.sh
+
+RUN useradd -m -u 1000 demo && chown -R demo:demo /app/build
+USER demo
+
+CMD ["/app/docker/run_demo.sh"]
